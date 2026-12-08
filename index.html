@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="ms">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Penjaga Gol Jawi</title>
+<link href="https://fonts.googleapis.com/css2?family=Amiri:wght@700&family=Baloo+2:wght@600;800&display=swap" rel="stylesheet">
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:'Baloo 2',system-ui,sans-serif;color:#fff;user-select:none}
+  canvas{display:block;width:100vw;height:100vh}
+  video{display:none}
+  #help{position:fixed;left:10px;bottom:6px;font-size:12px;opacity:.5;pointer-events:none}
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="cv"></canvas>
+<div id="help">SPACE = Mula · M = Tukar mod · P = 1/2 pemain · ESC = Menu · S = Rangka · E = Ubah zon pad (seret) · R = Set semula zon · F = Skrin penuh</div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+/* ================= TETAPAN (boleh ubah) ================= */
+const CONFIG = {
+  gameSeconds: 60,          // tempoh satu pusingan
+  dwellMs: 900,             // berapa lama kaki perlu atas pad untuk aktif
+  hitsPerTarget: 3,         // mod kuiz: tukar huruf sasaran selepas 3 tangkapan betul
+  targetMaxSeconds: 15,     // mod kuiz: tukar huruf jika terlalu lama
+  correctChance: 0.45,      // mod kuiz: peratus bola membawa huruf betul
+  letters: [
+    {ch:'ا',n:'Alif'},{ch:'ب',n:'Ba'},{ch:'ت',n:'Ta'},{ch:'ث',n:'Tsa'},{ch:'ج',n:'Jim'},
+    {ch:'ح',n:'Ha'},{ch:'خ',n:'Kho'},{ch:'د',n:'Dal'},{ch:'ذ',n:'Zal'},{ch:'ر',n:'Ra'},
+    {ch:'ز',n:'Zai'},{ch:'س',n:'Sin'},{ch:'ش',n:'Syin'},{ch:'ص',n:'Sod'},{ch:'ض',n:'Dhod'},
+    {ch:'ط',n:'To'},{ch:'ظ',n:'Zo'},{ch:'ع',n:'Ain'},{ch:'غ',n:'Ghain'},{ch:'ف',n:'Fa'},
+    {ch:'ق',n:'Qof'},{ch:'ك',n:'Kaf'},{ch:'ل',n:'Lam'},{ch:'م',n:'Mim'},{ch:'ن',n:'Nun'},
+    {ch:'و',n:'Wau'},{ch:'ه',n:'Ha'},{ch:'ء',n:'Hamzah'},{ch:'ي',n:'Ya'}
+  ]
+};
+const MODES = ['Tangkap Bola', 'Kuiz Huruf Jawi'];
+const PCOL  = ['#FF8A5B', '#4EA8FF'];          // warna Pemain 1, Pemain 2
+const PNAME = ['PEMAIN 1', 'PEMAIN 2'];
+const MP = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+
+/* ================= Kanvas ================= */
+const video = document.getElementById('cam');
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0;
+function resize(){
+  const d = window.devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  cv.width = W*d; cv.height = H*d;
+  ctx.setTransform(d,0,0,d,0,0);
+}
+addEventListener('resize', resize); resize();
+
+/* ================= Bunyi ================= */
+let actx = null;
+function beep(f=600, dur=.12, type='sine', vol=.2){
+  try{
+    actx = actx || new (window.AudioContext||window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = type; o.frequency.value = f;
+    g.gain.setValueAtTime(vol, actx.currentTime);
+    g.gain.exponentialRampToValueAtTime(.001, actx.currentTime+dur);
+    o.connect(g).connect(actx.destination); o.start(); o.stop(actx.currentTime+dur);
+  }catch(e){}
+}
+const sfx = {
+  catch(pi=0){ const b = pi ? 1.25 : 1; beep(880*b,.1,'triangle'); setTimeout(()=>beep(1320*b,.14,'triangle'),70); },
+  wrong(){ beep(160,.35,'sawtooth',.15); },
+  miss(){ beep(260,.25,'square',.08); },
+  tick(){ beep(700,.08); },
+  go(){ beep(1000,.35,'triangle'); },
+  pad(){ beep(520,.08,'triangle'); setTimeout(()=>beep(780,.1,'triangle'),80); },
+  end(){ [660,880,990,1320].forEach((f,i)=>setTimeout(()=>beep(f,.18,'triangle'),i*130)); }
+};
+
+/* ================= Keadaan ================= */
+let landmarker = null, poses = [], lastVT = -1, errMsg = '';
+let state = 'intro';   // intro, loading, error, menu, countdown, play, result
+let mode = 0, players = 1, showSkel = true, editZones = false;
+let cdStart = 0, lastTick = 4, G = null, CV = null;
+const bestKey = () => `pgj_best_${mode}_${players}`;
+const getBest = () => +(localStorage.getItem(bestKey()) || 0);
+
+function defaultZones(){ return {
+  mula:   {x:.04, y:.75, w:.26, h:.21},
+  pemain: {x:.37, y:.75, w:.26, h:.21},
+  mod:    {x:.70, y:.75, w:.26, h:.21} }; }
+let zones = (()=>{ const d = defaultZones();
+  try{ const z = JSON.parse(localStorage.getItem('pgj_zones3')); if(z) return {...d, ...z}; }catch(e){} return d; })();
+function saveZones(){ try{ localStorage.setItem('pgj_zones3', JSON.stringify(zones)); }catch(e){} }
+const ZK = ['mula','pemain','mod'];
+const dwell = {mula:0, pemain:0, mod:0}, padLock = {mula:false, pemain:false, mod:false};
+
+/* ================= Kamera + model ================= */
+async function start(){
+  state = 'loading';
+  try{ actx = actx || new (window.AudioContext||window.webkitAudioContext)(); actx.resume(); }catch(e){}
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280},height:{ideal:720},facingMode:'user'},audio:false});
+    video.srcObject = stream; await video.play();
+  }catch(e){ errMsg = 'Kamera tidak dapat dibuka: ' + e.message; state = 'error'; return; }
+  try{
+    const fs = await FilesetResolver.forVisionTasks(MP + '/wasm');
+    const opts = d => ({ baseOptions:{modelAssetPath:MODEL, delegate:d}, runningMode:'VIDEO', numPoses:2,
+                         minPoseDetectionConfidence:.5, minPosePresenceConfidence:.5, minTrackingConfidence:.5 });
+    try{ landmarker = await PoseLandmarker.createFromOptions(fs, opts('GPU')); }
+    catch(e){ landmarker = await PoseLandmarker.createFromOptions(fs, opts('CPU')); }
+  }catch(e){ errMsg = 'Model gagal dimuat — pastikan ada internet. (' + e.message + ')'; state = 'error'; return; }
+  state = 'menu';
+}
+
+function detect(){
+  if(!landmarker || video.readyState < 2 || video.currentTime === lastVT) return;
+  lastVT = video.currentTime;
+  const r = landmarker.detectForVideo(video, performance.now());
+  poses = r.landmarks || [];
+}
+
+/* Peta koordinat kamera -> skrin (cermin, object-fit: cover) */
+function cover(){
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const s = Math.max(W/vw, H/vh), dw = vw*s, dh = vh*s;
+  return { dw, dh, ox:(W-dw)/2, oy:(H-dh)/2 };
+}
+function P(lm, i){
+  if(!lm || !lm[i]) return null;
+  const l = lm[i];
+  return { x: CV.ox + (1-l.x)*CV.dw, y: CV.oy + l.y*CV.dh, v: l.visibility ?? 1 };
+}
+function body(lm){
+  const ls = P(lm,11), rs = P(lm,12);
+  if(!ls || !rs || ls.v < .3 || rs.v < .3) return null;
+  const sw = Math.max(40, Math.hypot(ls.x-rs.x, ls.y-rs.y));
+  const hands = [[15,19],[16,20]].map(([w,f])=>{
+    const a = P(lm,w), b = P(lm,f);
+    if(!a || !b || a.v < .3) return null;
+    return { x: a.x + (b.x-a.x)*1.4, y: a.y + (b.y-a.y)*1.4 };
+  }).filter(Boolean);
+  const feet = [27,28,31,32].map(i=>P(lm,i)).filter(p => p && p.v > .4);
+  return { lm, sw, cx:(ls.x+rs.x)/2, cy:(ls.y+rs.y)/2, hands, feet, handR: Math.max(35, sw*.38) };
+}
+/* Tentukan siapa Pemain 1 (kiri skrin) dan Pemain 2 (kanan skrin) */
+function assign(bodies){
+  if(players === 1) return [ [...bodies].sort((a,b)=>b.sw-a.sw)[0] || null ];   // ambil yang paling dekat
+  const res = [null, null];
+  const s = [...bodies].sort((a,b)=>a.cx-b.cx);
+  if(s.length >= 2){ res[0] = s[0]; res[1] = s[s.length-1]; }
+  else if(s.length === 1){ res[s[0].cx < W/2 ? 0 : 1] = s[0]; }
+  return res;
+}
+function region(pi){ return players === 1 ? {x0:0, x1:W} : (pi === 0 ? {x0:0, x1:W/2} : {x0:W/2, x1:W}); }
+
+/* ================= Pad pijak (maya) ================= */
+function zoneRect(k){ const z = zones[k]; return { x:z.x*W, y:z.y*H, w:z.w*W, h:z.h*H }; }
+function padsActive(){ return (state==='menu' || state==='result') && !editZones; }
+function updatePads(bodies, dt){
+  const feet = bodies.flatMap(b => b.feet);
+  for(const k of ZK){
+    const r = zoneRect(k);
+    const show = k !== 'pemain' || state === 'menu';
+    const inside = show && padsActive() && feet.some(f => f.x>r.x && f.x<r.x+r.w && f.y>r.y && f.y<r.y+r.h);
+    if(inside && !padLock[k]){
+      dwell[k] += dt;
+      if(dwell[k] >= CONFIG.dwellMs){ dwell[k] = 0; padLock[k] = true; triggerPad(k); }
+    } else if(!inside){
+      dwell[k] = Math.max(0, dwell[k] - dt*2); padLock[k] = false;
+    }
+  }
+}
+function triggerPad(k){
+  sfx.pad();
+  if(k === 'mula') startCountdown();
+  else if(k === 'pemain' && state === 'menu') players = players === 1 ? 2 : 1;
+  else if(k === 'mod' && state === 'menu') mode = (mode+1) % MODES.length;
+  else if(k === 'mod' && state === 'result') state = 'menu';
+}
+
+/* ================= Permainan ================= */
+function startCountdown(){
+  if(!(state==='menu' || state==='result')) return;
+  state = 'countdown'; cdStart = performance.now(); lastTick = 4;
+}
+function newPlayer(now, pi){
+  const p = { pi, score:0, combo:0, maxCombo:0, caught:0, missed:0, wrong:0, balls:[],
+              nextSpawn: now + 500 + pi*350, target:null, targetSince:now, targetHits:0 };
+  if(mode === 1) pickTarget(p);
+  return p;
+}
+function newGame(){
+  const now = performance.now();
+  G = { tStart:now, parts:[], pops:[], pl: Array.from({length:players}, (_,i)=>newPlayer(now, i)), newBest:false };
+  state = 'play'; sfx.go();
+}
+function rnd(a){ return a[Math.floor(Math.random()*a.length)]; }
+function pickTarget(p){
+  let t; do{ t = rnd(CONFIG.letters); } while(p.target && t.ch === p.target.ch);
+  p.target = t; p.targetSince = performance.now(); p.targetHits = 0;
+}
+function spawn(p, B, now){
+  const el = (now - G.tStart)/1000, rg = region(p.pi), rw = rg.x1 - rg.x0;
+  const sw = B ? B.sw : rw*.12, cx = B ? B.cx : (rg.x0+rg.x1)/2, cy = B ? B.cy : H*.45;
+  const side = Math.random() < .5 ? -1 : 1;
+  let tx = cx + side*sw*(.4 + Math.random()*1.6);
+  let ty = cy + sw*(-1.7 + Math.random()*2.7);
+  tx = Math.min(rg.x1 - rw*.07, Math.max(rg.x0 + rw*.07, tx));
+  ty = Math.min(H*.82, Math.max(H*.16, ty));
+  let label = null, correct = true;
+  if(mode === 1){
+    correct = Math.random() < CONFIG.correctChance;
+    if(correct) label = p.target.ch;
+    else { let d; do{ d = rnd(CONFIG.letters); } while(d.ch === p.target.ch); label = d.ch; }
+  }
+  p.balls.push({ sx: (rg.x0+rg.x1)/2 + (Math.random()-.5)*rw*.25, sy: H*.28, tx, ty, t0:now,
+                 dur: Math.max(1250, 2300 - el*16), label, correct,
+                 R: Math.min(115, Math.max(45, sw*.6)), p:0, x:0, y:0, r:0, done:false });
+  p.nextSpawn = now + Math.max(750, 1700 - el*15) * (.8 + Math.random()*.4);
+}
+function pop(x, y, text, color){ G.pops.push({x, y, text, color, t:performance.now()}); }
+function burst(x, y, color){
+  for(let i=0;i<18;i++){ const a = Math.random()*Math.PI*2, s = 2+Math.random()*6;
+    G.parts.push({x, y, vx:Math.cos(a)*s, vy:Math.sin(a)*s-2, life:1, color}); }
+}
+function updatePlayer(p, B, now){
+  if(now >= p.nextSpawn && p.balls.length < (players === 1 ? 3 : 2)) spawn(p, B, now);
+  if(mode === 1 && (now - p.targetSince)/1000 > CONFIG.targetMaxSeconds) pickTarget(p);
+  for(const b of p.balls){
+    if(b.done) continue;
+    const t = b.p = (now - b.t0)/b.dur;
+    const k = Math.min(t, 1.15);
+    b.x = b.sx + (b.tx - b.sx)*k;
+    b.y = b.sy + (b.ty - b.sy)*k - Math.sin(Math.PI*Math.min(k,1))*H*.08;
+    b.r = 8 + (b.R - 8)*Math.pow(Math.min(k,1), 1.5);
+
+    if(B && t >= .7 && t <= 1.1){
+      const hit = B.hands.some(h => Math.hypot(h.x-b.x, h.y-b.y) < b.r + B.handR*.6);
+      if(hit){
+        b.done = true;
+        if(mode === 0 || b.correct){
+          const pts = 10 + p.combo*2;
+          p.score += pts; p.combo++; p.maxCombo = Math.max(p.maxCombo, p.combo); p.caught++;
+          sfx.catch(p.pi); burst(b.x, b.y, '#7CFFB2'); pop(b.x, b.y, '+'+pts, '#7CFFB2');
+          if(mode === 1 && ++p.targetHits >= CONFIG.hitsPerTarget) pickTarget(p);
+        } else {
+          p.score = Math.max(0, p.score-5); p.combo = 0; p.wrong++;
+          sfx.wrong(); burst(b.x, b.y, '#FF6B6B'); pop(b.x, b.y, 'Salah! -5', '#FF6B6B');
+        }
+        continue;
+      }
+    }
+    if(t > 1.12){
+      b.done = true;
+      if(mode === 0 || b.correct){ p.missed++; p.combo = 0; sfx.miss(); pop(b.x, b.y, 'Terlepas!', '#FFD166'); }
+    }
+  }
+  p.balls = p.balls.filter(b => !b.done);
+}
+function updateGame(PB, now, dt){
+  if((now - G.tStart)/1000 >= CONFIG.gameSeconds){ endGame(); return; }
+  G.pl.forEach((p, i) => updatePlayer(p, PB[i], now));
+  for(const q of G.parts){ q.x += q.vx; q.y += q.vy; q.vy += .25; q.life -= dt/700; }
+  G.parts = G.parts.filter(q => q.life > 0);
+  G.pops = G.pops.filter(q => now - q.t < 900);
+}
+function endGame(){
+  state = 'result'; sfx.end();
+  const top = Math.max(...G.pl.map(p => p.score));
+  if(top > getBest()){ G.newBest = true; try{ localStorage.setItem(bestKey(), top); }catch(e){} }
+  for(const k of ZK) padLock[k] = true;   // elak tercetus serta-merta jika kaki masih atas pad
+}
+
+/* ================= Lukisan ================= */
+function txt(s, x, y, size, color='#fff', align='center', font="'Baloo 2'", weight=800){
+  ctx.font = `${weight} ${size}px ${font}, system-ui, sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.lineWidth = Math.max(3, size/9); ctx.strokeStyle = 'rgba(0,0,0,.55)';
+  ctx.strokeText(s, x, y); ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+function panel(x, y, w, h, a=.55, border=null){
+  ctx.fillStyle = `rgba(8,14,40,${a})`; ctx.beginPath(); ctx.roundRect(x, y, w, h, 22); ctx.fill();
+  if(border){ ctx.strokeStyle = border; ctx.lineWidth = 4; ctx.stroke(); }
+}
+function drawVideo(){
+  if(video.readyState >= 2){
+    ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);
+    ctx.drawImage(video, CV.ox, CV.oy, CV.dw, CV.dh); ctx.restore();
+  }
+  ctx.fillStyle = state === 'play' ? 'rgba(4,10,35,.45)' : 'rgba(4,10,35,.6)';
+  ctx.fillRect(0, 0, W, H);
+}
+function drawDivider(){
+  if(players !== 2 || state === 'intro' || state === 'loading' || state === 'error') return;
+  ctx.fillStyle = PCOL[0] + '14'; ctx.fillRect(0, 0, W/2, H);
+  ctx.fillStyle = PCOL[1] + '14'; ctx.fillRect(W/2, 0, W/2, H);
+  ctx.strokeStyle = 'rgba(255,255,255,.7)'; ctx.lineWidth = 4; ctx.setLineDash([18,14]);
+  ctx.beginPath(); ctx.moveTo(W/2, 0); ctx.lineTo(W/2, H); ctx.stroke(); ctx.setLineDash([]);
+}
+const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,31],[28,32]];
+function drawBody(B, col){
+  if(showSkel){
+    ctx.strokeStyle = col + 'CC'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    for(const [a,b] of BONES){ const p = P(B.lm,a), q = P(B.lm,b);
+      if(p && q && p.v > .4 && q.v > .4){ ctx.beginPath(); ctx.moveTo(p.x,p.y); ctx.lineTo(q.x,q.y); ctx.stroke(); } }
+  }
+  for(const h of B.hands){
+    const g = ctx.createRadialGradient(h.x, h.y, 2, h.x, h.y, B.handR);
+    g.addColorStop(0, 'rgba(255,255,255,.95)'); g.addColorStop(.5, col + '99'); g.addColorStop(1, col + '00');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(h.x, h.y, B.handR, 0, Math.PI*2); ctx.fill();
+  }
+  if(padsActive()) for(const f of B.feet){
+    ctx.fillStyle = 'rgba(255,209,102,.9)'; ctx.beginPath(); ctx.arc(f.x, f.y, 9, 0, Math.PI*2); ctx.fill();
+  }
+}
+function drawBodies(bodies, PB){
+  for(const B of bodies){
+    const idx = PB.indexOf(B);
+    drawBody(B, idx >= 0 ? (players === 2 ? PCOL[idx] : '#78C8FF') : '#999999');
+  }
+}
+function drawZones(){
+  if(!(padsActive() || editZones)) return;
+  const labels = state === 'result'
+    ? {mula:'MAIN LAGI', mod:'MENU'}
+    : {mula:'MULA', pemain: players === 1 ? '1 → 2 PEMAIN' : '2 → 1 PEMAIN', mod:'TUKAR MOD'};
+  const cols = {mula:'#3DDC97', pemain:'#C77DFF', mod:'#4EA8FF'};
+  for(const k of ZK){
+    if(!labels[k] && !editZones) continue;
+    const r = zoneRect(k), c = cols[k], prog = dwell[k]/CONFIG.dwellMs;
+    ctx.fillStyle = c + '33'; ctx.beginPath(); ctx.roundRect(r.x, r.y, r.w, r.h, 18); ctx.fill();
+    if(prog > 0){ ctx.fillStyle = c + 'AA'; ctx.beginPath(); ctx.roundRect(r.x, r.y + r.h*(1-prog), r.w, r.h*prog, 18); ctx.fill(); }
+    ctx.setLineDash([14,10]); ctx.lineWidth = 4; ctx.strokeStyle = c;
+    ctx.beginPath(); ctx.roundRect(r.x, r.y, r.w, r.h, 18); ctx.stroke(); ctx.setLineDash([]);
+    txt('👣 ' + (labels[k] || k.toUpperCase()), r.x + r.w/2, r.y + r.h/2, Math.min(40, r.h*.28, r.w*.11), '#fff');
+    if(editZones){ ctx.fillStyle = '#fff'; ctx.fillRect(r.x+r.w-16, r.y+r.h-16, 16, 16); }
+  }
+}
+function drawBall(b, col){
+  const sh = Math.min(1, b.p);
+  ctx.strokeStyle = `rgba(255,255,255,${.15 + .45*sh})`; ctx.lineWidth = 3; ctx.setLineDash([8,8]);
+  ctx.beginPath(); ctx.arc(b.tx, b.ty, b.R, 0, Math.PI*2); ctx.stroke(); ctx.setLineDash([]);
+  const base = mode === 1 ? '#FFE08A' : '#ffffff';
+  const g = ctx.createRadialGradient(b.x - b.r*.35, b.y - b.r*.35, b.r*.1, b.x, b.y, b.r);
+  g.addColorStop(0, '#fff'); g.addColorStop(.6, base); g.addColorStop(1, '#8a8fa8');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI*2); ctx.fill();
+  if(players === 2){ ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI*2); ctx.stroke(); }
+  if(b.p >= .7 && b.p <= 1.1){ ctx.strokeStyle = '#7CFFB2'; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(b.x, b.y, b.r+5, 0, Math.PI*2); ctx.stroke(); }
+  if(b.label){
+    ctx.font = `700 ${b.r*1.15}px 'Amiri', serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#1b2350'; ctx.fillText(b.label, b.x, b.y + b.r*.08);
+  } else {
+    ctx.fillStyle = '#1b2350';
+    for(let i=0;i<5;i++){ const a = i*Math.PI*2/5 + b.p*6;
+      ctx.beginPath(); ctx.arc(b.x + Math.cos(a)*b.r*.55, b.y + Math.sin(a)*b.r*.55, b.r*.16, 0, Math.PI*2); ctx.fill(); }
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r*.2, 0, Math.PI*2); ctx.fill();
+  }
+}
+function drawTarget(p, cx, y, w){
+  if(mode !== 1 || !p.target) return;
+  panel(cx - w/2, y, w, 104, .72, players === 2 ? PCOL[p.pi] : null);
+  txt('TANGKAP HURUF', cx, y + 20, 18, '#9fb4ff');
+  ctx.font = "700 66px 'Amiri', serif"; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#FFE08A'; ctx.fillText(p.target.ch, cx - w*.2, y + 66);
+  txt(p.target.n, cx + w*.18, y + 66, 34);
+}
+function drawHUD(now){
+  const left = Math.max(0, CONFIG.gameSeconds - (now - G.tStart)/1000);
+  const tcol = left < 10 ? '#FF6B6B' : '#fff';
+  if(players === 1){
+    const p = G.pl[0];
+    panel(16, 16, 220, 90); txt('MARKAH', 126, 40, 20, '#9fb4ff'); txt(p.score, 126, 76, 44);
+    panel(W-236, 16, 220, 90); txt('MASA', W-126, 40, 20, '#9fb4ff'); txt(Math.ceil(left)+'s', W-126, 76, 44, tcol);
+    if(p.combo >= 3) txt('COMBO x' + p.combo, 126, 130, 28, '#FFD166');
+    drawTarget(p, W/2, 12, 360);
+  } else {
+    panel(W/2-80, 12, 160, 80, .75); txt(Math.ceil(left)+'s', W/2, 52, 44, tcol);
+    G.pl.forEach((p, i) => {
+      const x = i === 0 ? 16 : W-236;
+      panel(x, 16, 220, 90, .6, PCOL[i]);
+      txt(PNAME[i], x+110, 40, 20, PCOL[i]); txt(p.score, x+110, 76, 44);
+      if(p.combo >= 3) txt('COMBO x' + p.combo, x+110, 130, 26, '#FFD166');
+      drawTarget(p, i === 0 ? W*.25 : W*.75, 150, Math.min(300, W*.4));
+    });
+  }
+}
+function drawEffects(now){
+  for(const q of G.parts){ ctx.globalAlpha = Math.max(0, q.life); ctx.fillStyle = q.color;
+    ctx.beginPath(); ctx.arc(q.x, q.y, 6, 0, Math.PI*2); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  for(const q of G.pops){ const a = (now - q.t)/900; ctx.globalAlpha = 1 - a;
+    txt(q.text, q.x, q.y - 60*a, 40, q.color); }
+  ctx.globalAlpha = 1;
+}
+function statLine(p){
+  return mode === 0 ? `Tangkap ${p.caught} · Terlepas ${p.missed} · Combo ${p.maxCombo}`
+                    : `Betul ${p.caught} · Salah ${p.wrong} · Terlepas ${p.missed}`;
+}
+function drawOverlay(now, PB){
+  if(state === 'intro'){
+    txt('⚽ PENJAGA GOL JAWI', W/2, H*.38, Math.min(80, W*.07));
+    txt('Klik di mana-mana untuk hidupkan kamera & bunyi', W/2, H*.52, 30, '#9fb4ff', 'center', "'Baloo 2'", 600);
+  } else if(state === 'loading'){
+    txt('Memuatkan kamera & model AI…', W/2, H/2, 40);
+  } else if(state === 'error'){
+    txt('⚠️ ' + errMsg, W/2, H/2, 26, '#FF6B6B', 'center', "'Baloo 2'", 600);
+  } else if(state === 'menu'){
+    txt('⚽ PENJAGA GOL JAWI', W/2, H*.11, Math.min(72, W*.06));
+    panel(W/2-290, H*.18, 580, 128, .65);
+    txt(`${players} PEMAIN · ${MODES[mode]}`, W/2, H*.18 + 42, 38, '#FFD166');
+    txt('Markah terbaik: ' + getBest(), W/2, H*.18 + 92, 26, '#9fb4ff', 'center', "'Baloo 2'", 600);
+    const tip = mode === 0 ? 'Tangkap semua bola dengan tangan!' : 'Tangkap bola berhuruf betul sahaja — elak yang salah!';
+    txt(tip, W/2, H*.42, 28, '#fff', 'center', "'Baloo 2'", 600);
+    if(players === 1){
+      const ok = !!PB[0];
+      txt(ok ? 'Pijak pad MULA untuk bermain' : 'Berdiri di depan kamera — pastikan seluruh badan & KAKI kelihatan',
+          W/2, H*.52, 30, ok ? '#7CFFB2' : '#FFD166');
+    } else {
+      [0,1].forEach(i => {
+        const ok = !!PB[i], cx = i === 0 ? W*.25 : W*.75;
+        txt(PNAME[i] + (ok ? ' ✔ SEDIA' : ' — berdiri di ' + (i === 0 ? 'KIRI' : 'KANAN')),
+            cx, H*.53, Math.min(30, W*.024), ok ? PCOL[i] : '#FFD166');
+      });
+      txt('Pijak pad MULA bila kedua-dua pemain sedia', W/2, H*.62, 24, '#fff', 'center', "'Baloo 2'", 600);
+    }
+    if(editZones) txt('MOD UBAH ZON: seret kotak / bucu putih untuk ubah saiz. R = set semula. Tekan E bila siap.', W/2, H*.68, 22, '#FFD166', 'center', "'Baloo 2'", 600);
+  } else if(state === 'countdown'){
+    const n = 3 - Math.floor((now - cdStart)/1000);
+    if(n !== lastTick && n > 0){ lastTick = n; sfx.tick(); }
+    if(n <= 0){ newGame(); return; }
+    txt(n, W/2, H/2, 220, '#FFD166');
+    txt(players === 2 ? 'Kekal di bahagian masing-masing!' : 'Bersedia! Angkat tangan!', W/2, H/2 + 150, 36);
+  } else if(state === 'result'){
+    if(players === 1){
+      const p = G.pl[0];
+      panel(W/2-300, H*.1, 600, H*.5, .75);
+      txt('TAMAT!', W/2, H*.1 + 55, 64, '#FFD166');
+      txt('Markah: ' + p.score, W/2, H*.1 + 135, 56);
+      if(G.newBest) txt('🏆 REKOD BAHARU!', W/2, H*.1 + 195, 34, '#7CFFB2');
+      txt(statLine(p), W/2, H*.1 + 250, 28, '#9fb4ff', 'center', "'Baloo 2'", 600);
+    } else {
+      const [a, b] = G.pl, win = a.score === b.score ? -1 : (a.score > b.score ? 0 : 1);
+      panel(W/2-340, H*.06, 680, 90, .8);
+      txt(win < 0 ? '🤝 SERI!' : `🏆 ${PNAME[win]} MENANG!`, W/2, H*.06 + 46, 54, win < 0 ? '#FFD166' : PCOL[win]);
+      G.pl.forEach((p, i) => {
+        const cx = i === 0 ? W*.25 : W*.75, w = Math.min(420, W*.44);
+        panel(cx - w/2, H*.22, w, H*.36, .75, PCOL[i]);
+        txt(PNAME[i], cx, H*.22 + 40, 32, PCOL[i]);
+        txt(p.score, cx, H*.22 + 110, 80);
+        txt(statLine(p), cx, H*.22 + 180, Math.min(22, w*.055), '#9fb4ff', 'center', "'Baloo 2'", 600);
+      });
+      if(G.newBest) txt('🏆 REKOD BAHARU!', W/2, H*.64, 30, '#7CFFB2');
+    }
+  }
+}
+
+/* ================= Gelung utama ================= */
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(100, now - last); last = now;
+  CV = cover();
+  detect();
+  const bodies = poses.map(body).filter(Boolean);
+  const PB = assign(bodies);
+  ctx.clearRect(0, 0, W, H);
+  if(state !== 'intro') drawVideo();
+  drawDivider();
+  updatePads(bodies, dt);
+  drawZones();
+  if(state === 'play'){
+    updateGame(PB, now, dt);
+    if(state === 'play') G.pl.forEach(p => [...p.balls].sort((a,b) => a.p - b.p).forEach(b => drawBall(b, PCOL[p.pi])));
+  }
+  drawBodies(bodies, PB);
+  if(G && (state === 'play' || state === 'result')){ drawEffects(now); if(state === 'play') drawHUD(now); }
+  drawOverlay(now, PB);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* ================= Input: tetikus & kekunci ================= */
+let drag = null;
+cv.addEventListener('pointerdown', e => {
+  if(state === 'intro'){ start(); return; }
+  if(!editZones) return;
+  for(const k of ZK){
+    const r = zoneRect(k);
+    if(e.clientX > r.x && e.clientX < r.x+r.w && e.clientY > r.y && e.clientY < r.y+r.h){
+      const rs = e.clientX > r.x+r.w-28 && e.clientY > r.y+r.h-28;
+      drag = { k, resize:rs, sx:e.clientX, sy:e.clientY, z:{...zones[k]} }; break;
+    }
+  }
+});
+addEventListener('pointermove', e => {
+  if(!drag) return;
+  const dx = (e.clientX - drag.sx)/W, dy = (e.clientY - drag.sy)/H, z = zones[drag.k];
+  if(drag.resize){ z.w = Math.max(.08, drag.z.w + dx); z.h = Math.max(.08, drag.z.h + dy); }
+  else { z.x = drag.z.x + dx; z.y = drag.z.y + dy; }
+});
+addEventListener('pointerup', () => { if(drag){ drag = null; saveZones(); } });
+
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if(state === 'intro'){ start(); return; }
+  if(k === ' '){ e.preventDefault(); startCountdown(); }          // pad fizikal (Makey Makey/ESP32) boleh hantar SPACE
+  else if(k === 'm' && state === 'menu'){ mode = (mode+1) % MODES.length; sfx.pad(); }
+  else if(k === 'm' && state === 'result'){ state = 'menu'; }
+  else if(k === 'p' && state === 'menu'){ players = players === 1 ? 2 : 1; sfx.pad(); }
+  else if(k === 'escape'){ state = 'menu'; }
+  else if(k === 's'){ showSkel = !showSkel; }
+  else if(k === 'e'){ editZones = !editZones; if(editZones) state = 'menu'; }
+  else if(k === 'r' && editZones){ zones = defaultZones(); saveZones(); }
+  else if(k === 'f'){ document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
+});
+</script>
+</body>
+</html>
