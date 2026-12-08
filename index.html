@@ -15,25 +15,28 @@
 <body>
 <video id="cam" playsinline muted></video>
 <canvas id="cv"></canvas>
-<div id="help">SPACE = Mula · P = Lawan komputer / 2 pemain · T = Tahap · ESC = Menu · S = Rangka · E = Ubah zon pad (seret) · R = Set semula zon · F = Skrin penuh</div>
+<div id="help">SPACE = Mula · P = 1/2 pemain · T = Tahap · ESC = Menu · S = Rangka · V = Bayang kamera · E = Ubah zon pad · R = Set semula zon · F = Skrin penuh</div>
 
 <script type="module">
 import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
 
 /* ================= TETAPAN (boleh ubah) ================= */
 const CONFIG = {
-  winPoints: 7,          // mata untuk menang
-  dwellMs: 900,          // tempoh kaki atas pad untuk aktif
-  netTop: 0.50,          // ketinggian bucu atas jaring (0 = atas skrin, 1 = bawah)
-  floorY: 0.93,          // paras lantai
-  ballSize: 0.05,        // saiz bola (nisbah tinggi skrin)
-  serveFloat: 0.45,      // bola servis jatuh lebih perlahan
-  spikeSpeed: 1.2,
-  minMove: 1.2,          // bola dihantar sekurang-kurangnya 1.2 x lebar bahu dari lawan (paksa bergerak)       // kelajuan tangan (tinggi skrin/saat) untuk dikira "smash"
-  levels: [
-    { name:'Mudah',     grav:0.70, cpuMiss:0.35, cpuSpeed:0.55 },
-    { name:'Sederhana', grav:0.95, cpuMiss:0.20, cpuSpeed:0.85 },
-    { name:'Sukar',     grav:1.20, cpuMiss:0.10, cpuSpeed:1.20 }
+  winPoints: 7,        // mata untuk menang
+  dwellMs: 900,        // tempoh kaki atas pad untuk aktif
+  horizon: 0.36,       // paras ufuk (0 = atas skrin)
+  floor: 0.95,         // paras lantai di hadapan pemain
+  netZ: 1.0,           // jarak jaring (unit kedalaman)
+  netH: 0.30,          // tinggi jaring (nisbah tinggi skrin)
+  ballSize: 0.05,      // saiz bola dekat pemain
+  minMove: 1.0,        // bola datang sekurang-kurangnya 1 x lebar bahu dari pemain (paksa bergerak)
+  spikeSpeed: 1.2,     // kelajuan tangan untuk dikira SMASH
+  serveFloat: 0.35,    // bola servis pemain jatuh perlahan
+  ghost: 0.35,         // kelegapan bayang kamera pemain
+  levels: [            // flightT = masa bola sampai kepada pemain (saat) — besar = lebih perlahan
+    { name:'Mudah',     flightT:2.3, cpuMiss:0.35, cpuSpeed:0.9 },
+    { name:'Sederhana', flightT:1.8, cpuMiss:0.22, cpuSpeed:1.3 },
+    { name:'Sukar',     flightT:1.35, cpuMiss:0.12, cpuSpeed:1.8 }
   ]
 };
 const PCOL = ['#FF8A5B', '#4EA8FF'];
@@ -66,8 +69,10 @@ function beep(f=600, dur=.12, type='sine', vol=.2){
 }
 const sfx = {
   hit(sp){ beep(sp ? 220 : 320, .12, 'square', .18); beep(sp ? 110 : 160, .18, 'sine', .3); },
-  net(){ beep(140, .2, 'sawtooth', .12); },
-  point(){ beep(880,.12,'triangle'); setTimeout(()=>beep(660,.2,'triangle'),120); },
+  cpu(){ beep(260, .1, 'square', .1); },
+  net(){ beep(140, .25, 'sawtooth', .12); },
+  win1(){ beep(880,.12,'triangle'); setTimeout(()=>beep(1320,.2,'triangle'),120); },
+  lose1(){ beep(330,.15,'triangle'); setTimeout(()=>beep(220,.25,'triangle'),140); },
   tick(){ beep(700,.08); }, go(){ beep(1000,.3,'triangle'); },
   pad(){ beep(520,.08,'triangle'); setTimeout(()=>beep(780,.1,'triangle'),80); },
   win(){ [660,880,990,1320].forEach((f,i)=>setTimeout(()=>beep(f,.2,'triangle'),i*140)); }
@@ -75,28 +80,25 @@ const sfx = {
 
 /* ================= Keadaan ================= */
 let landmarker = null, poses = [], lastVT = -1, errMsg = '';
-let state = 'intro';  // intro loading error menu countdown serve play point result
-let players = 1, level = 0, showSkel = true, editZones = false;
-let cdStart = 0, lastTick = 4, CV = null, stateT = 0, msg = '';
-let score = [0,0], server = 0, ball = null, cpu = null, trail = [], flash = [];
-const prevHands = [[], []];   // kelajuan tangan setiap pemain
+let state = 'intro';   // intro loading error menu countdown play result
+let players = 1, level = 0, showSkel = true, showGhost = true, editZones = false;
+let cdStart = 0, lastTick = 4, CV = null, courts = [], winner = -1;
+const prevHands = [[], []];
 
 function defaultZones(){ return {
-  mula:   {x:.04, y:.75, w:.26, h:.21},
-  pemain: {x:.37, y:.75, w:.26, h:.21},
-  tahap:  {x:.70, y:.75, w:.26, h:.21} }; }
+  mula:   {x:.04, y:.76, w:.26, h:.2},
+  pemain: {x:.37, y:.76, w:.26, h:.2},
+  tahap:  {x:.70, y:.76, w:.26, h:.2} }; }
 let zones = (()=>{ const d = defaultZones();
-  try{ const z = JSON.parse(localStorage.getItem('bt_zones')); if(z) return {...d, ...z}; }catch(e){} return d; })();
-function saveZones(){ try{ localStorage.setItem('bt_zones', JSON.stringify(zones)); }catch(e){} }
+  try{ const z = JSON.parse(localStorage.getItem('btd_zones')); if(z) return {...d, ...z}; }catch(e){} return d; })();
+function saveZones(){ try{ localStorage.setItem('btd_zones', JSON.stringify(zones)); }catch(e){} }
 const ZK = ['mula','pemain','tahap'];
 const dwell = {mula:0, pemain:0, tahap:0}, padLock = {mula:false, pemain:false, tahap:false};
 
-const L = () => CONFIG.levels[level];
-const G = () => H * 1.5 * L().grav;               // graviti (px/s²)
-const R = () => H * CONFIG.ballSize;
-const NET_Y = () => H * CONFIG.netTop;
-const FLOOR = () => H * CONFIG.floorY;
-const NAME = i => i === 0 ? 'PEMAIN 1' : (players === 1 ? 'KOMPUTER' : 'PEMAIN 2');
+const LV = () => CONFIG.levels[level];
+const GRAV = () => H * 1.6;
+const HOR = () => H * CONFIG.horizon, FL = () => H * CONFIG.floor;
+const NETH = () => H * CONFIG.netH, BR = () => H * CONFIG.ballSize;
 
 /* ================= Kamera + model ================= */
 async function start(){
@@ -142,35 +144,37 @@ function body(lm){
   return { lm, sw, cx:(ls.x+rs.x)/2, cy:(ls.y+rs.y)/2, hands, feet, handR: Math.max(35, sw*.42) };
 }
 function assign(bodies){
-  if(players === 1){                                  // pemain di separuh kiri sahaja
-    const left = bodies.filter(b => b.cx < W*.6).sort((a,b)=>b.sw-a.sw);
-    return [left[0] || null, null];
-  }
+  if(players === 1) return [ [...bodies].sort((a,b)=>b.sw-a.sw)[0] || null, null ];
   const res = [null, null], s = [...bodies].sort((a,b)=>a.cx-b.cx);
   if(s.length >= 2){ res[0] = s[0]; res[1] = s[s.length-1]; }
   else if(s.length === 1) res[s[0].cx < W/2 ? 0 : 1] = s[0];
   return res;
 }
-/* kira kelajuan tangan (tinggi skrin / saat) */
 function handSpeeds(PB, now){
   [0,1].forEach(i => {
     const B = PB[i], prev = prevHands[i];
     if(!B){ prevHands[i] = []; return; }
-    B.hands.forEach((h, k) => {
-      const p = prev[k];
-      h.speed = (p && now - p.t > 0 && now - p.t < 200) ? Math.hypot(h.x-p.x, h.y-p.y) / H / ((now - p.t)/1000) : 0;
-      h.vx = p ? (h.x - p.x) : 0;
-    });
+    B.hands.forEach((h, k) => { const p = prev[k];
+      h.speed = (p && now - p.t > 0 && now - p.t < 200) ? Math.hypot(h.x-p.x, h.y-p.y)/H/((now - p.t)/1000) : 0; });
     prevHands[i] = B.hands.map(h => ({x:h.x, y:h.y, t:now}));
   });
 }
+
+/* ================= Perspektif (pandangan dari depan) =================
+   x = kiri/kanan (px dari tengah gelanggang), y = tinggi dari lantai (px),
+   z = kedalaman (0 = tempat pemain berdiri, 1 = jaring, ~2 = robot lawan) */
+function proj(c, x, y, z){
+  const s = 1/(1 + Math.max(z, -0.65));
+  return { x: c.cx + x*s, y: HOR() + (FL() - HOR())*s - y*s, s };
+}
+function toWorld(c, sx, sy){ return { x: sx - c.cx, y: FL() - sy }; }   // titik skrin -> dunia (pada z = 0)
 
 /* ================= Pad pijak ================= */
 function zoneRect(k){ const z = zones[k]; return { x:z.x*W, y:z.y*H, w:z.w*W, h:z.h*H }; }
 function padsActive(){ return (state==='menu' || state==='result') && !editZones; }
 function padLabel(k){
   if(state === 'result') return {mula:'MAIN LAGI', tahap:'MENU'}[k];
-  return { mula:'MULA', pemain: players === 1 ? 'LAWAN KOMPUTER' : '2 PEMAIN', tahap:'TAHAP: ' + L().name }[k];
+  return { mula:'MULA', pemain: players + ' PEMAIN', tahap:'TAHAP: ' + LV().name }[k];
 }
 function updatePads(bodies, dt){
   const feet = bodies.flatMap(b => b.feet);
@@ -196,103 +200,115 @@ function startCountdown(){
   if(!(state === 'menu' || state === 'result')) return;
   state = 'countdown'; cdStart = performance.now(); lastTick = 4;
 }
+function makeCourt(i){
+  const x0 = players === 1 ? 0 : i*W/2, w = players === 1 ? W : W/2;
+  return { i, x0, w, cx: x0 + w/2, CW: w*.40, score:[0,0], server:'cpu',
+           ball:null, cpu:{x:0, z:2, tx:0}, sub:'serve', subT:0, msg:'', flash:[] };
+}
 function newMatch(){
-  score = [0,0]; server = 0; flash = [];
-  cpu = { x: W*.75, hy: NET_Y() - H*.05, miss:false };
-  sfx.go(); serve(server);
+  courts = Array.from({length:players}, (_,i) => makeCourt(i));
+  winner = -1; state = 'play'; sfx.go();
+  const now = performance.now();
+  courts.forEach(c => serve(c, null, now));
 }
-function serve(side, PB){
-  const B = PB && PB[side];
-  const x = B ? B.cx : (side === 0 ? W*.25 : W*.75);
-  ball = { x: Math.min(side === 0 ? W/2 - R()*2 : W - R()*2, Math.max(side === 0 ? R()*2 : W/2 + R()*2, x)),
-           y: H*.1, vx:0, vy:0, last:-1, lastT:0, served:false, spike:false };
-  trail = []; state = 'serve'; stateT = performance.now();
-  msg = 'SERVIS: ' + NAME(side);
+function serve(c, B, now){
+  c.sub = 'serve'; c.subT = now;
+  if(c.server === 'cpu'){
+    c.ball = { x:c.cpu.x, y:H*.42, z:c.cpu.z, vx:0, vy:0, vz:0, held:true, float:false, last:null };
+    c.msg = 'Lawan servis… bersedia!';
+  } else {
+    const px = B ? B.cx - c.cx : 0, py = B ? FL() - B.cy + B.sw*1.4 : H*.7;
+    c.ball = { x:px, y:Math.min(H*.85, py), z:0.05, vx:0, vy:0, vz:0, held:true, float:true, last:null };
+    c.msg = 'Giliran anda servis — pukul bola!';
+  }
 }
-/* lontar bola melengkung ke gelanggang lawan */
-function shoot(fromSide, PB, spike){
-  const to = 1 - fromSide, r = R(), g = G();
-  const opp = to === 1 && players === 1 ? null : PB[to];
-  const lo = to === 0 ? r*2 : W/2 + r*3, hi = to === 0 ? W/2 - r*3 : W - r*2;
-  // jatuh di mana-mana dalam gelanggang lawan — elak betul-betul di depan lawan supaya dia perlu bergerak
-  let tx = lo + Math.random()*(hi-lo);
-  if(opp){
-    for(let n = 0; n < 6 && Math.abs(tx - opp.cx) < opp.sw*CONFIG.minMove; n++) tx = lo + Math.random()*(hi-lo);
+/* halakan bola ke titik (tx,ty,tz) dalam masa T, dan pastikan lepas jaring */
+function aim(b, tx, ty, tz, T){
+  const g = GRAV(), r = BR();
+  for(let n = 0; n < 12; n++){
+    b.vx = (tx - b.x)/T; b.vz = (tz - b.z)/T; b.vy = (ty - b.y + .5*g*T*T)/T;
+    const tn = (CONFIG.netZ - b.z)/b.vz;
+    if(!(tn > 0 && tn < T)) break;
+    const yn = b.y + b.vy*tn - .5*g*tn*tn;
+    if(yn > NETH() + r*1.5) break;
+    T += .12;
   }
-  tx = Math.min(hi, Math.max(lo, tx));
-  let apex = spike ? H*.30 : H*(.08 + Math.random()*.08);
-  const x0 = ball.x, y0 = ball.y, landY = FLOOR() - r;
-  let vx = 0, vy = 0;
-  for(let n = 0; n < 8; n++){
-    if(apex > y0 - 30) apex = y0 - 30;
-    const tUp = Math.sqrt(2*Math.max(1, y0 - apex)/g), tDn = Math.sqrt(2*(landY - apex)/g);
-    vx = (tx - x0)/(tUp + tDn); vy = -g*tUp;
-    const tn = (W/2 - x0)/vx, yn = y0 + vy*tn + .5*g*tn*tn;   // tinggi bola ketika melintasi jaring
-    if(tn < 0 || yn < NET_Y() - r*1.6) break;
-    apex -= H*.06;                                            // tinggikan lengkung supaya lepas jaring
-  }
-  ball.vx = vx; ball.vy = vy; ball.last = fromSide; ball.lastT = performance.now();
-  ball.served = true; ball.spike = spike; ball.crossed = false; ball.missDecided = false;
+  b.T = T; b.tx = tx; b.ty = ty; b.tz = tz; b.t0 = performance.now();
+}
+function playerShoot(c, h){
+  const b = c.ball, spike = (h.speed || 0) > CONFIG.spikeSpeed, lv = LV();
+  const tz = 1.6 + Math.random()*.5, tx = (Math.random()*2 - 1)*c.CW*.8, ty = H*.38;
+  b.held = false; b.float = false; b.last = 'me'; b.spike = spike; b.z = Math.max(b.z, 0);
+  aim(b, tx, ty, tz, spike ? .85 : 1.3);
+  const far = Math.abs(tx - c.cpu.x) > c.CW*.9;
+  b.miss = Math.random() < lv.cpuMiss + (spike ? .25 : 0) + (far ? .1 : 0);
+  c.cpu.tx = b.miss ? tx + (Math.random() < .5 ? -1 : 1) * c.CW*.4 : tx;
   sfx.hit(spike);
-  flash.push({x:ball.x, y:ball.y, t:performance.now(), text: spike ? 'SMASH!' : '', col: PCOL[fromSide]});
+  const p = proj(c, b.x, b.y, b.z);
+  c.flash.push({x:p.x, y:p.y, t:performance.now(), text: spike ? 'SMASH!' : 'TAMPAR!', col:PCOL[c.i]});
 }
-function onSide(x, side){ return side === 0 ? x < W/2 : x >= W/2; }
-function updateBall(PB, dt, now){
-  const r = R(), g = G() * (ball.served ? 1 : CONFIG.serveFloat);
-  const px = ball.x;
-  ball.vy += g*dt; ball.x += ball.vx*dt; ball.y += ball.vy*dt;
+function cpuShoot(c, B){
+  const b = c.ball, lv = LV();
+  let ty = H*.5, tx = (Math.random()*2 - 1)*c.CW*.85;
+  if(B){
+    const shoulder = FL() - B.cy;
+    ty = Math.min(H*.75, Math.max(H*.25, shoulder + (Math.random()*1.6 - .6)*B.sw));
+    const px = B.cx - c.cx;
+    for(let n = 0; n < 8 && Math.abs(tx - px) < B.sw*CONFIG.minMove; n++) tx = (Math.random()*2 - 1)*c.CW*.85;
+  }
+  b.held = false; b.float = false; b.last = 'cpu'; b.spike = false;
+  aim(b, tx, ty, 0, lv.flightT);
+  sfx.cpu();
+}
+function point(c, toMe, why, now){
+  if(c.sub !== 'play' && c.sub !== 'serve') return;
+  c.score[toMe ? 0 : 1]++; c.server = toMe ? 'me' : 'cpu';
+  c.msg = (why ? why + ' ' : '') + (toMe ? 'MATA untuk anda! 🎉' : 'Mata untuk lawan');
+  toMe ? sfx.win1() : sfx.lose1();
+  c.sub = 'point'; c.subT = now;
+}
+function updateCourt(c, B, dt, now){
+  const b = c.ball, lv = LV(), r = BR();
+  // robot bergerak
+  const cpuTarget = (b && b.last === 'me') ? c.cpu.tx : 0;
+  const step = lv.cpuSpeed * c.CW * dt;
+  c.cpu.x += Math.max(-step, Math.min(step, cpuTarget - c.cpu.x));
+  if(b && b.last === 'me') c.cpu.z += (b.tz - c.cpu.z) * Math.min(1, dt*3);
 
-  // dinding tepi
-  if(ball.x < r){ ball.x = r; ball.vx = Math.abs(ball.vx)*.6; }
-  if(ball.x > W - r){ ball.x = W - r; ball.vx = -Math.abs(ball.vx)*.6; }
+  if(c.sub === 'serve'){
+    if(c.server === 'cpu'){ b.x = c.cpu.x; b.z = c.cpu.z; if(now - c.subT > 1300){ c.sub = 'play'; cpuShoot(c, B); } }
+    else if(now - c.subT > 900){ c.sub = 'play'; b.held = false; }
+    else if(B){ b.x = B.cx - c.cx; }
+  }
+  if(c.sub === 'point'){
+    if(now - c.subT > 1700){
+      if(Math.max(...c.score) >= CONFIG.winPoints){ c.sub = 'done'; return; }
+      serve(c, B, now);
+    }
+    return;
+  }
+  if(c.sub !== 'play' || !b || b.held) return;
+
+  const g = GRAV() * (b.float ? CONFIG.serveFloat : 1), pz = b.z;
+  b.vy -= g*dt; b.x += b.vx*dt; b.y += b.vy*dt; b.z += b.vz*dt;
+
   // jaring
-  const crossed = (px < W/2) !== (ball.x < W/2);
-  if(crossed){
-    if(ball.y + r*.5 > NET_Y()){ ball.x = px < W/2 ? W/2 - r : W/2 + r; ball.vx = -ball.vx*.35; sfx.net(); }
-    else ball.crossed = true;
+  if((pz - CONFIG.netZ) * (b.z - CONFIG.netZ) < 0 && b.y < NETH()){
+    sfx.net(); point(c, b.last === 'cpu', 'Kena jaring!', now); return;
   }
   // pemain memukul
-  for(const i of [0,1]){
-    const B = PB[i];
-    if(!B || !onSide(ball.x, i)) continue;
-    if(ball.last === i && now - ball.lastT < 450) continue;
+  if(B && b.last !== 'me' && (b.float || (b.z > -.15 && b.z < .2))){
+    const bp = proj(c, b.x, b.y, b.z);
     for(const h of B.hands){
-      if(Math.hypot(h.x - ball.x, h.y - ball.y) < r + B.handR*.7){
-        ball.x = Math.min(i === 0 ? W/2 - r : W - r, Math.max(i === 0 ? r : W/2 + r, ball.x));
-        shoot(i, PB, (h.speed || 0) > CONFIG.spikeSpeed); return;
-      }
+      if(Math.hypot(h.x - bp.x, h.y - bp.y) < r*bp.s + B.handR*.8){ playerShoot(c, h); return; }
     }
   }
-  // komputer
-  if(players === 1) updateCPU(PB, dt, now);
-  // jatuh ke lantai
-  if(ball.y + r >= FLOOR()){
-    const landSide = ball.x < W/2 ? 0 : 1, winner = 1 - landSide;
-    score[winner]++; server = winner;
-    flash.push({x:ball.x, y:FLOOR() - r, t:now, text:'MATA!', col:PCOL[winner]});
-    msg = (ball.served ? '' : 'Servis tidak disambut! ') + 'MATA untuk ' + NAME(winner);
-    sfx.point(); state = 'point'; stateT = now; ball.y = FLOOR() - r;
-  }
-}
-function updateCPU(PB, dt, now){
-  const r = R(), g = G() * (ball.served ? 1 : CONFIG.serveFloat), lv = L();
-  const mine = ball.x >= W/2 && ball.last !== 1;
-  let target = W*.75;
-  if(mine){
-    if(ball.crossed && ball.missDecided !== true){ ball.missDecided = true; cpu.miss = Math.random() < lv.cpuMiss + (ball.spike ? .2 : 0); }
-    if(!ball.served) cpu.miss = false;
-    const dy = cpu.hy - ball.y, disc = ball.vy*ball.vy + 2*g*dy;
-    const t = disc >= 0 ? (-ball.vy + Math.sqrt(disc))/g : 0;
-    target = ball.x + ball.vx*Math.max(0, t);
-    if(cpu.miss) target += (ball.vx >= 0 ? 1 : -1) * r*5;
-  }
-  target = Math.min(W - r*2, Math.max(W/2 + r*2, target));
-  const step = lv.cpuSpeed * W * dt;
-  cpu.x += Math.max(-step, Math.min(step, target - cpu.x));
-  if(mine && !(ball.last === 1 && now - ball.lastT < 450) &&
-     Math.hypot(cpu.x - ball.x, cpu.hy - ball.y) < r + H*.06){
-    shoot(1, PB, Math.random() < .15 * (level + 1));
-  }
+  // robot memukul
+  if(b.last === 'me' && !b.miss && b.z >= b.tz - .05 && Math.abs(c.cpu.x - b.x) < c.CW*.3){ cpuShoot(c, B); return; }
+  // bola jatuh / terlepas
+  if(b.y <= 0){ point(c, b.z > CONFIG.netZ, b.z > CONFIG.netZ ? 'Lawan terlepas!' : (b.float ? 'Servis tidak kena!' : 'Bola jatuh!'), now); return; }
+  if(b.z < -.6){ point(c, false, 'Terlepas!', now); return; }
+  if(b.z > 3.2){ point(c, true, 'Lawan terlepas!', now); }
 }
 
 /* ================= Lukisan ================= */
@@ -306,27 +322,109 @@ function panel(x, y, w, h, a=.6, border=null){
   ctx.fillStyle = `rgba(8,14,40,${a})`; ctx.beginPath(); ctx.roundRect(x, y, w, h, 20); ctx.fill();
   if(border){ ctx.strokeStyle = border; ctx.lineWidth = 4; ctx.stroke(); }
 }
-function drawVideo(){
-  if(video.readyState >= 2){
-    ctx.save(); ctx.translate(W,0); ctx.scale(-1,1); ctx.drawImage(video, CV.ox, CV.oy, CV.dw, CV.dh); ctx.restore();
-  }
-  ctx.fillStyle = 'rgba(4,10,35,.5)'; ctx.fillRect(0,0,W,H);
+function drawScenery(){
+  const hor = HOR();
+  let g = ctx.createLinearGradient(0, 0, 0, hor);
+  g.addColorStop(0, '#4FA3E0'); g.addColorStop(1, '#BFE6FF');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, hor);
+  ctx.fillStyle = '#2E86C1'; ctx.fillRect(0, hor - H*.03, W, H*.03);                 // laut
+  g = ctx.createLinearGradient(0, hor, 0, H);
+  g.addColorStop(0, '#E9C98B'); g.addColorStop(1, '#F6DDA8');
+  ctx.fillStyle = g; ctx.fillRect(0, hor, W, H - hor);                              // pasir
+  // pokok kelapa ringkas di ufuk
+  ctx.fillStyle = '#1E7B4A';
+  for(let i = 0; i < 9; i++){ const x = (i + .5)*W/9, s = H*.03;
+    ctx.fillRect(x - 2, hor - s*2.6, 4, s*2.6);
+    ctx.beginPath(); ctx.ellipse(x, hor - s*2.6, s*1.3, s*.5, 0, 0, Math.PI*2); ctx.fill(); }
 }
-function drawCourt(){
-  const f = FLOOR(), n = NET_Y();
-  ctx.fillStyle = PCOL[0] + '12'; ctx.fillRect(0, 0, W/2, H);
-  ctx.fillStyle = PCOL[1] + '12'; ctx.fillRect(W/2, 0, W/2, H);
-  // pasir
-  const g = ctx.createLinearGradient(0, f, 0, H); g.addColorStop(0, 'rgba(240,200,120,.85)'); g.addColorStop(1, 'rgba(200,150,80,.85)');
-  ctx.fillStyle = g; ctx.fillRect(0, f, W, H - f);
-  ctx.fillStyle = '#fff'; ctx.fillRect(0, f - 3, W, 6);
-  // tiang & jaring
-  ctx.fillStyle = '#ddd'; ctx.fillRect(W/2 - 5, n - 10, 10, f - n + 10);
-  const mh = H*.13;
-  ctx.fillStyle = 'rgba(255,255,255,.12)'; ctx.fillRect(W/2 - 4, n, 8, mh);
-  ctx.strokeStyle = 'rgba(255,255,255,.55)'; ctx.lineWidth = 1.5;
-  for(let y = n; y <= n + mh; y += 12){ ctx.beginPath(); ctx.moveTo(W/2 - 6, y); ctx.lineTo(W/2 + 6, y); ctx.stroke(); }
-  ctx.fillStyle = '#fff'; ctx.fillRect(W/2 - 10, n - 6, 20, 10);
+function drawGhost(){
+  if(!showGhost || video.readyState < 2) return;
+  ctx.save(); ctx.globalAlpha = CONFIG.ghost; ctx.translate(W,0); ctx.scale(-1,1);
+  ctx.drawImage(video, CV.ox, CV.oy, CV.dw, CV.dh); ctx.restore();
+}
+function line3(c, a, b, col, w){
+  const p = proj(c, ...a), q = proj(c, ...b);
+  ctx.strokeStyle = col; ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke();
+}
+function drawCourt(c){
+  const CW = c.CW, Z = 2.4;
+  // lantai gelanggang
+  const a = proj(c, -CW, 0, -.3), b = proj(c, CW, 0, -.3), d = proj(c, CW, 0, Z), e = proj(c, -CW, 0, Z);
+  ctx.fillStyle = 'rgba(255,255,255,.10)';
+  ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.lineTo(d.x,d.y); ctx.lineTo(e.x,e.y); ctx.fill();
+  const wl = 'rgba(255,255,255,.9)';
+  line3(c, [-CW,0,-.3], [-CW,0,Z], wl, 4); line3(c, [CW,0,-.3], [CW,0,Z], wl, 4);
+  line3(c, [-CW,0,Z], [CW,0,Z], wl, 3); line3(c, [-CW,0,CONFIG.netZ], [CW,0,CONFIG.netZ], wl, 3);
+  line3(c, [-CW,0,.55], [CW,0,.55], 'rgba(255,255,255,.5)', 2); line3(c, [-CW,0,1.5], [CW,0,1.5], 'rgba(255,255,255,.5)', 2);
+}
+function drawNet(c){
+  const CW = c.CW*1.08, n = CONFIG.netZ, top = NETH(), band = H*.12;
+  const tl = proj(c, -CW, top, n), tr = proj(c, CW, top, n), bl = proj(c, -CW, top - band, n), br = proj(c, CW, top - band, n);
+  ctx.fillStyle = 'rgba(20,20,30,.35)';
+  ctx.beginPath(); ctx.moveTo(tl.x,tl.y); ctx.lineTo(tr.x,tr.y); ctx.lineTo(br.x,br.y); ctx.lineTo(bl.x,bl.y); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 1;
+  for(let k = 0; k <= 24; k++){ const x = tl.x + (tr.x - tl.x)*k/24; ctx.beginPath(); ctx.moveTo(x, tl.y); ctx.lineTo(x, bl.y); ctx.stroke(); }
+  for(let k = 0; k <= 4; k++){ const y = tl.y + (bl.y - tl.y)*k/4; ctx.beginPath(); ctx.moveTo(tl.x, y); ctx.lineTo(tr.x, y); ctx.stroke(); }
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 5; ctx.beginPath(); ctx.moveTo(tl.x, tl.y); ctx.lineTo(tr.x, tr.y); ctx.stroke();
+  ctx.strokeStyle = '#ddd'; ctx.lineWidth = 6;
+  [[-CW],[CW]].forEach(([x]) => { const p = proj(c, x, top, n), q = proj(c, x, 0, n);
+    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke(); });
+}
+function drawCPU(c){
+  const p = proj(c, c.cpu.x, 0, c.cpu.z), s = p.s, u = H*.11*s;
+  ctx.fillStyle = 'rgba(0,0,0,.25)'; ctx.beginPath(); ctx.ellipse(p.x, p.y, u*.8, u*.2, 0, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#7B61FF'; ctx.beginPath(); ctx.roundRect(p.x - u*.5, p.y - u*2.1, u, u*1.5, 10*s); ctx.fill();      // badan
+  ctx.fillStyle = '#e6e0ff'; ctx.beginPath(); ctx.roundRect(p.x - u*.45, p.y - u*3, u*.9, u*.8, 12*s); ctx.fill();    // kepala
+  ctx.fillStyle = '#1b2350'; [-.18,.18].forEach(o => { ctx.beginPath(); ctx.arc(p.x + o*u, p.y - u*2.65, u*.08, 0, Math.PI*2); ctx.fill(); });
+  ctx.strokeStyle = '#7B61FF'; ctx.lineWidth = Math.max(3, 10*s); ctx.lineCap = 'round';                               // tangan ke atas
+  ctx.beginPath(); ctx.moveTo(p.x - u*.5, p.y - u*1.9); ctx.lineTo(p.x - u*.8, p.y - u*3.1); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(p.x + u*.5, p.y - u*1.9); ctx.lineTo(p.x + u*.8, p.y - u*3.1); ctx.stroke();
+}
+function drawBallShadow(c){
+  const b = c.ball; if(!b || c.sub === 'point') return;
+  const p = proj(c, b.x, 0, b.z), k = Math.max(.2, 1 - b.y/H);
+  ctx.fillStyle = `rgba(0,0,0,${.35*k})`;
+  ctx.beginPath(); ctx.ellipse(p.x, p.y, BR()*p.s*1.2, BR()*p.s*.35, 0, 0, Math.PI*2); ctx.fill();
+}
+function drawBall(c){
+  const b = c.ball; if(!b) return;
+  const p = proj(c, b.x, b.y, b.z), r = BR()*p.s;
+  const g = ctx.createRadialGradient(p.x - r*.35, p.y - r*.35, r*.1, p.x, p.y, r);
+  g.addColorStop(0, '#fff'); g.addColorStop(.6, '#FFE08A'); g.addColorStop(1, '#C98A2B');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI*2); ctx.fill();
+  ctx.strokeStyle = 'rgba(40,60,140,.7)'; ctx.lineWidth = Math.max(1.5, 3*p.s);
+  const rot = (b.x + b.y + b.z*300) / 60;
+  for(let i=0;i<3;i++){ ctx.beginPath(); ctx.arc(p.x, p.y, r*.95, rot + i*2.1, rot + i*2.1 + 1.2); ctx.stroke(); }
+  // bola dekat & boleh dipukul — cincin hijau
+  if(b.last !== 'me' && (b.float || (b.z > -.15 && b.z < .2)) && !b.held){
+    ctx.strokeStyle = '#7CFFB2'; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(p.x, p.y, r + 6, 0, Math.PI*2); ctx.stroke();
+  }
+}
+/* penanda: di mana bola akan sampai kepada pemain */
+function drawIncoming(c, B, now){
+  const b = c.ball;
+  if(!b || b.last !== 'cpu' || c.sub !== 'play' || b.z < 0) return;
+  const tLeft = b.z / Math.max(.01, -b.vz), urgent = tLeft < .5;
+  const col = urgent ? '#FF6B6B' : '#FFE08A';
+  const hit = proj(c, b.tx, b.ty, 0), fl = proj(c, b.tx, 0, 0);
+  ctx.strokeStyle = col + 'AA'; ctx.lineWidth = 3; ctx.setLineDash([10,12]);
+  ctx.beginPath(); ctx.moveTo(fl.x, fl.y); ctx.lineTo(hit.x, hit.y); ctx.stroke(); ctx.setLineDash([]);
+  ctx.lineWidth = 6; ctx.strokeStyle = col;
+  ctx.beginPath(); ctx.ellipse(fl.x, fl.y - 8, BR()*2, BR()*.55, 0, 0, Math.PI*2); ctx.stroke();
+  txt('👣', fl.x, fl.y - 10, BR()*.9);
+  const rr = BR()*(1.1 + Math.min(2.5, tLeft*1.5));            // cincin mengecil bila bola makin dekat
+  ctx.lineWidth = 5; ctx.setLineDash([8,8]);
+  ctx.beginPath(); ctx.arc(hit.x, hit.y, rr, 0, Math.PI*2); ctx.stroke(); ctx.setLineDash([]);
+  ctx.beginPath(); ctx.arc(hit.x, hit.y, BR()*1.05, 0, Math.PI*2); ctx.stroke();
+  if(B){
+    const d = hit.x - B.cx;
+    if(Math.abs(d) > B.sw*.6){
+      const dir = Math.sign(d), y = B.cy - B.sw*1.7, x = B.cx + dir*B.sw*.35;
+      ctx.fillStyle = col; ctx.beginPath();
+      ctx.moveTo(x + dir*B.sw*.9, y); ctx.lineTo(x, y - B.sw*.42); ctx.lineTo(x, y + B.sw*.42); ctx.fill();
+      txt('GERAK', x - dir*B.sw*.55, y, Math.max(20, B.sw*.32), col);
+    }
+  }
 }
 const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,31],[28,32]];
 function drawBody(B, col){
@@ -340,99 +438,22 @@ function drawBody(B, col){
     g.addColorStop(0, 'rgba(255,255,255,.95)'); g.addColorStop(.5, col + '99'); g.addColorStop(1, col + '00');
     ctx.fillStyle = g; ctx.beginPath(); ctx.arc(h.x, h.y, B.handR, 0, Math.PI*2); ctx.fill();
   }
-  if(padsActive()) for(const f of B.feet){ ctx.fillStyle = 'rgba(255,209,102,.9)'; ctx.beginPath(); ctx.arc(f.x, f.y, 9, 0, Math.PI*2); ctx.fill(); }
+  if(padsActive()) for(const f of B.feet){ ctx.fillStyle = 'rgba(255,209,102,.95)'; ctx.beginPath(); ctx.arc(f.x, f.y, 9, 0, Math.PI*2); ctx.fill(); }
 }
-function drawCPU(){
-  if(players !== 1 || !cpu) return;
-  const x = cpu.x, hy = cpu.hy, by = FLOOR() - H*.16, s = H*.07;
-  ctx.fillStyle = '#4EA8FF'; ctx.beginPath(); ctx.roundRect(x - s*.8, by - s*.2, s*1.6, s*1.8, 14); ctx.fill();   // badan
-  ctx.fillStyle = '#cfe6ff'; ctx.beginPath(); ctx.roundRect(x - s*.7, by - s*1.5, s*1.4, s*1.15, 16); ctx.fill(); // kepala
-  ctx.fillStyle = '#1b2350'; [-.3,.3].forEach(o => { ctx.beginPath(); ctx.arc(x + o*s, by - s*.95, s*.13, 0, Math.PI*2); ctx.fill(); });
-  ctx.strokeStyle = '#4EA8FF'; ctx.lineWidth = 8; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(x, by); ctx.lineTo(x, hy); ctx.stroke();                                              // lengan
-  const g = ctx.createRadialGradient(x, hy, 2, x, hy, H*.06);
-  g.addColorStop(0, '#fff'); g.addColorStop(.5, '#4EA8FF99'); g.addColorStop(1, '#4EA8FF00');
-  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, hy, H*.06, 0, Math.PI*2); ctx.fill();
+function drawFlash(c, now){
+  c.flash = c.flash.filter(f => now - f.t < 800);
+  for(const f of c.flash){ const a = (now - f.t)/800;
+    ctx.globalAlpha = 1 - a; ctx.strokeStyle = f.col; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.arc(f.x, f.y, 30 + a*90, 0, Math.PI*2); ctx.stroke();
+    txt(f.text, f.x, f.y - 60 - a*40, 42, f.col); ctx.globalAlpha = 1; }
 }
-/* ramalan tempat bola jatuh */
-function predictLanding(){
-  const r = R(), g = G() * (ball.served ? 1 : CONFIG.serveFloat), landY = FLOOR() - r;
-  const disc = ball.vy*ball.vy + 2*g*(landY - ball.y);
-  if(disc < 0) return null;
-  const t = (-ball.vy + Math.sqrt(disc))/g;
-  let x = ball.x + ball.vx*t;
-  const lo = r, span = W - 2*r;                     // pantulan dinding tepi
-  let u = ((x - lo) % (2*span) + 2*span) % (2*span);
-  x = lo + (u > span ? 2*span - u : u);
-  // bola yang akan kena jaring: anggap jatuh di sebelah asal
-  if(ball.last >= 0 && !ball.crossed && ((ball.x < W/2) !== (x < W/2))){
-    const tn = (W/2 - ball.x)/ball.vx, yn = ball.y + ball.vy*tn + .5*g*tn*tn;
-    if(tn > 0 && yn + r*.5 > NET_Y()) x = ball.x < W/2 ? W/2 - r*2 : W/2 + r*2;
-  }
-  return { x, t };
-}
-function drawLanding(now, PB){
-  if(!ball || !(state === 'play' || state === 'serve')) return;
-  const L0 = predictLanding(); if(!L0) return;
-  const side = L0.x < W/2 ? 0 : 1, col = PCOL[side], f = FLOOR();
-  const pulse = 1 + .15*Math.sin(now/120), urgent = L0.t < .6;
-  // garis panduan menegak
-  ctx.strokeStyle = col + '88'; ctx.lineWidth = 3; ctx.setLineDash([10,12]);
-  ctx.beginPath(); ctx.moveTo(L0.x, f); ctx.lineTo(L0.x, Math.max(0, Math.min(ball.y, f))); ctx.stroke(); ctx.setLineDash([]);
-  // sasaran di lantai
-  ctx.lineWidth = 6; ctx.strokeStyle = urgent ? '#FF6B6B' : col;
-  ctx.beginPath(); ctx.ellipse(L0.x, f, R()*1.8*pulse, R()*.5*pulse, 0, 0, Math.PI*2); ctx.stroke();
-  ctx.fillStyle = (urgent ? '#FF6B6B' : col) + '55';
-  ctx.beginPath(); ctx.ellipse(L0.x, f, R()*1.1, R()*.32, 0, 0, Math.PI*2); ctx.fill();
-  txt('⬇', L0.x, f - R()*1.4 - 6*Math.sin(now/150), R()*1.1, urgent ? '#FF6B6B' : col);
-  // anak panah "GERAK" pada pemain yang perlu menyambut
-  const B = PB[side];
-  if(B && (players === 2 || side === 0)){
-    const d = L0.x - B.cx;
-    if(Math.abs(d) > B.sw*.6){
-      const dir = Math.sign(d), y = B.cy - B.sw*1.6, x = B.cx + dir*B.sw*.4;
-      ctx.fillStyle = col; ctx.beginPath();
-      ctx.moveTo(x + dir*B.sw*.9, y); ctx.lineTo(x, y - B.sw*.4); ctx.lineTo(x, y + B.sw*.4); ctx.fill();
-      txt('GERAK', x - dir*B.sw*.5, y, Math.max(20, B.sw*.32), col);
-    }
-  }
-}
-function drawBall(){
-  if(!ball) return;
-  const r = R();
-  // bayang di lantai
-  const k = Math.max(.25, 1 - (FLOOR() - ball.y)/H);
-  ctx.fillStyle = `rgba(0,0,0,${.35*k})`; ctx.beginPath(); ctx.ellipse(ball.x, FLOOR() + 4, r*k*1.2, r*.3*k, 0, 0, Math.PI*2); ctx.fill();
-  // jejak
-  trail.push({x:ball.x, y:ball.y}); if(trail.length > 10) trail.shift();
-  trail.forEach((t, i) => { ctx.fillStyle = `rgba(255,230,120,${i/trail.length*.35})`; ctx.beginPath(); ctx.arc(t.x, t.y, r*(i/trail.length), 0, Math.PI*2); ctx.fill(); });
-  if(ball.y < -r){   // bola di luar skrin atas — tunjuk anak panah
-    ctx.fillStyle = '#FFE08A'; ctx.beginPath(); ctx.moveTo(ball.x, 8); ctx.lineTo(ball.x - 16, 34); ctx.lineTo(ball.x + 16, 34); ctx.fill();
-    return;
-  }
-  const g = ctx.createRadialGradient(ball.x - r*.35, ball.y - r*.35, r*.1, ball.x, ball.y, r);
-  g.addColorStop(0, '#fff'); g.addColorStop(.6, '#FFE08A'); g.addColorStop(1, '#C98A2B');
-  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(ball.x, ball.y, r, 0, Math.PI*2); ctx.fill();
-  ctx.strokeStyle = 'rgba(40,60,140,.7)'; ctx.lineWidth = 3;
-  const rot = (ball.x / r) * .5;
-  for(let i=0;i<3;i++){ ctx.beginPath(); ctx.arc(ball.x, ball.y, r*.95, rot + i*2.1, rot + i*2.1 + 1.2); ctx.stroke(); }
-}
-function drawFlash(now){
-  flash = flash.filter(f => now - f.t < 800);
-  for(const f of flash){
-    const a = (now - f.t)/800;
-    ctx.strokeStyle = f.col; ctx.globalAlpha = 1 - a; ctx.lineWidth = 6;
-    ctx.beginPath(); ctx.arc(f.x, f.y, R() + a*80, 0, Math.PI*2); ctx.stroke();
-    if(f.text) txt(f.text, f.x, f.y - 50 - a*40, 44, f.col);
-    ctx.globalAlpha = 1;
-  }
-}
-function drawScore(){
-  const w = Math.min(520, W*.5);
-  panel(W/2 - w/2, 12, w, 92, .72);
-  txt(NAME(0), W/2 - w*.3, 36, 20, PCOL[0]); txt(score[0], W/2 - w*.3, 72, 46);
-  txt(NAME(1), W/2 + w*.3, 36, 20, PCOL[1]); txt(score[1], W/2 + w*.3, 72, 46);
-  txt('–', W/2, 64, 40, '#9fb4ff'); txt('sehingga ' + CONFIG.winPoints, W/2, 30, 16, '#9fb4ff', 'center', 600);
+function drawHUD(c){
+  const w = Math.min(440, c.w*.8), x = c.cx - w/2;
+  panel(x, 12, w, 86, .72, players === 2 ? PCOL[c.i] : null);
+  txt(players === 2 ? 'PEMAIN ' + (c.i+1) : 'ANDA', c.cx - w*.28, 34, 20, PCOL[c.i]); txt(c.score[0], c.cx - w*.28, 68, 42);
+  txt('LAWAN', c.cx + w*.28, 34, 20, '#B9A8FF'); txt(c.score[1], c.cx + w*.28, 68, 42);
+  txt('–', c.cx, 62, 36, '#9fb4ff'); txt('sehingga ' + CONFIG.winPoints, c.cx, 28, 15, '#9fb4ff', 'center', 600);
+  if(c.sub === 'serve' || c.sub === 'point') txt(c.msg, c.cx, 130, Math.min(32, c.w*.04), c.sub === 'point' ? '#7CFFB2' : '#FFD166');
 }
 function drawZones(){
   if(!(padsActive() || editZones)) return;
@@ -440,47 +461,53 @@ function drawZones(){
   for(const k of ZK){
     const lbl = padLabel(k) || (editZones ? k.toUpperCase() : null); if(!lbl) continue;
     const r = zoneRect(k), c = cols[k], prog = dwell[k]/CONFIG.dwellMs;
-    ctx.fillStyle = c + '33'; ctx.beginPath(); ctx.roundRect(r.x, r.y, r.w, r.h, 18); ctx.fill();
-    if(prog > 0){ ctx.fillStyle = c + 'AA'; ctx.beginPath(); ctx.roundRect(r.x, r.y + r.h*(1-prog), r.w, r.h*prog, 18); ctx.fill(); }
+    ctx.fillStyle = c + '44'; ctx.beginPath(); ctx.roundRect(r.x, r.y, r.w, r.h, 18); ctx.fill();
+    if(prog > 0){ ctx.fillStyle = c + 'BB'; ctx.beginPath(); ctx.roundRect(r.x, r.y + r.h*(1-prog), r.w, r.h*prog, 18); ctx.fill(); }
     ctx.setLineDash([14,10]); ctx.lineWidth = 4; ctx.strokeStyle = c;
     ctx.beginPath(); ctx.roundRect(r.x, r.y, r.w, r.h, 18); ctx.stroke(); ctx.setLineDash([]);
     txt('👣 ' + lbl, r.x + r.w/2, r.y + r.h/2, Math.min(36, r.h*.26, r.w*.09));
     if(editZones){ ctx.fillStyle = '#fff'; ctx.fillRect(r.x+r.w-16, r.y+r.h-16, 16, 16); }
   }
 }
-function drawOverlay(now, PB){
+function drawMenu(now, PB){
   if(state === 'intro'){
+    ctx.fillStyle = '#0b1230'; ctx.fillRect(0,0,W,H);
     txt('🏐 BOLA TAMPAR GERAK', W/2, H*.38, Math.min(80, W*.07));
     txt('Klik di mana-mana untuk hidupkan kamera & bunyi', W/2, H*.52, 30, '#9fb4ff', 'center', 600);
   } else if(state === 'loading') txt('Memuatkan kamera & model AI…', W/2, H/2, 40);
   else if(state === 'error') txt('⚠️ ' + errMsg, W/2, H/2, 26, '#FF6B6B', 'center', 600);
   else if(state === 'menu'){
-    txt('🏐 BOLA TAMPAR GERAK', W/2, H*.1, Math.min(72, W*.06));
-    panel(W/2 - 300, H*.17, 600, 110, .7);
-    txt(players === 1 ? 'LAWAN KOMPUTER' : '2 PEMAIN', W/2, H*.17 + 38, 38, '#FFD166');
-    txt(`Tahap: ${L().name} · Menang ${CONFIG.winPoints} mata`, W/2, H*.17 + 82, 24, '#9fb4ff', 'center', 600);
-    txt('Tampar bola dengan tangan ke gelanggang lawan. Hayun laju = SMASH!', W/2, H*.38, Math.min(26, W*.022), '#fff', 'center', 600);
-    [0,1].forEach(i => {
-      if(players === 1 && i === 1) return;
-      const ok = !!PB[i], cx = players === 1 ? W*.25 : (i === 0 ? W*.25 : W*.75);
-      txt(NAME(i) + (ok ? ' ✔ SEDIA' : ' — berdiri di ' + (i === 0 ? 'KIRI' : 'KANAN')), cx, H*.5, Math.min(30, W*.024), ok ? PCOL[i] : '#FFD166');
+    panel(W/2 - 330, H*.05, 660, H*.5, .72);
+    txt('🏐 BOLA TAMPAR GERAK', W/2, H*.05 + 50, Math.min(60, W*.05));
+    txt(`${players} PEMAIN · Tahap ${LV().name}`, W/2, H*.05 + 110, 36, '#FFD166');
+    txt('Bola datang dari depan. Lihat 👣 tanda di lantai,', W/2, H*.05 + 160, Math.min(24, W*.02), '#fff', 'center', 600);
+    txt('bergerak ke situ dan TAMPAR bola ke depan! Hayun laju = SMASH', W/2, H*.05 + 192, Math.min(24, W*.02), '#fff', 'center', 600);
+    [0,1].slice(0, players).forEach(i => {
+      const ok = !!PB[i], cx = players === 1 ? W/2 : (i === 0 ? W*.32 : W*.68);
+      const lbl = players === 1 ? 'PEMAIN' : 'PEMAIN ' + (i+1);
+      txt(lbl + (ok ? ' ✔ SEDIA' : (players === 2 ? ' — berdiri di ' + (i === 0 ? 'KIRI' : 'KANAN') : ' — berdiri di depan kamera')),
+          cx, H*.05 + 245, Math.min(26, W*.021), ok ? '#7CFFB2' : '#FFD166');
     });
-    if(players === 1) txt('🤖 Komputer di kanan', W*.75, H*.5, Math.min(30, W*.024), PCOL[1]);
-    txt('Pijak pad MULA untuk bermain', W/2, H*.6, 26, '#7CFFB2', 'center', 600);
-    if(editZones) txt('MOD UBAH ZON: seret kotak / bucu putih untuk ubah saiz. R = set semula. Tekan E bila siap.', W/2, H*.67, 22, '#FFD166', 'center', 600);
+    txt('Pijak pad MULA untuk bermain', W/2, H*.05 + 290, 26, '#7CFFB2', 'center', 600);
+    if(editZones) txt('MOD UBAH ZON: seret kotak / bucu putih untuk ubah saiz. R = set semula. E bila siap.', W/2, H*.62, 22, '#FFD166', 'center', 600);
   } else if(state === 'countdown'){
     const n = 3 - Math.floor((now - cdStart)/1000);
     if(n !== lastTick && n > 0){ lastTick = n; sfx.tick(); }
     if(n <= 0){ newMatch(); return; }
-    txt(n, W/2, H/2, 220, '#FFD166'); txt('Kekal di gelanggang masing-masing!', W/2, H/2 + 150, 34);
-  } else if(state === 'serve' || state === 'point'){
-    txt(msg, W/2, H*.24, Math.min(40, W*.032), state === 'serve' ? '#FFD166' : '#7CFFB2');
+    txt(n, W/2, H/2, 220, '#FFD166'); txt('Bersedia! Angkat tangan!', W/2, H/2 + 150, 34);
   } else if(state === 'result'){
-    const win = score[0] > score[1] ? 0 : 1;
-    panel(W/2 - 320, H*.15, 640, H*.42, .8, PCOL[win]);
-    txt('🏆 ' + NAME(win) + ' MENANG!', W/2, H*.15 + 60, Math.min(58, W*.045), PCOL[win]);
-    txt(`${score[0]}  –  ${score[1]}`, W/2, H*.15 + 150, 90);
-    txt(`Tahap: ${L().name}`, W/2, H*.15 + 230, 26, '#9fb4ff', 'center', 600);
+    const c0 = courts[0];
+    let title, col;
+    if(players === 1){ const won = c0.score[0] > c0.score[1]; title = won ? '🏆 ANDA MENANG!' : 'LAWAN MENANG — cuba lagi!'; col = won ? '#7CFFB2' : '#FFD166'; }
+    else { title = '🏆 PEMAIN ' + (winner+1) + ' MENANG!'; col = PCOL[winner]; }
+    panel(W/2 - 340, H*.12, 680, H*.42, .82, col);
+    txt(title, W/2, H*.12 + 60, Math.min(54, W*.045), col);
+    courts.forEach((c, i) => {
+      const x = players === 1 ? W/2 : W/2 + (i ? 1 : -1)*W*.13;
+      if(players === 2) txt('PEMAIN ' + (i+1), x, H*.12 + 120, 26, PCOL[i]);
+      txt(`${c.score[0]} – ${c.score[1]}`, x, H*.12 + (players === 2 ? 180 : 150), players === 2 ? 60 : 84);
+    });
+    txt('Tahap: ' + LV().name, W/2, H*.12 + 250, 24, '#9fb4ff', 'center', 600);
   }
 }
 
@@ -493,22 +520,36 @@ function loop(now){
   const PB = assign(bodies);
   handSpeeds(PB, now);
   ctx.clearRect(0,0,W,H);
-  if(state !== 'intro') drawVideo();
-  const inGame = ['serve','play','point','result'].includes(state);
-  if(state !== 'intro' && state !== 'loading' && state !== 'error') drawCourt();
-  updatePads(bodies, dt*1000); drawZones();
 
-  if(state === 'serve' && now - stateT > 1300){ state = 'play'; }
-  if(state === 'play') updateBall(PB, dt, now);
-  else if(state === 'serve' && players === 1 && cpu) updateCPU(PB, 0, now);
-  if(state === 'point' && now - stateT > 1600){
-    if(Math.max(...score) >= CONFIG.winPoints){ state = 'result'; sfx.win(); for(const k of ZK) padLock[k] = true; }
-    else serve(server, PB);
+  if(state !== 'intro'){
+    drawScenery();
+    drawGhost();
+    const show = (state === 'play' || state === 'result') ? courts : [makeCourt(0)].concat(players === 2 ? [makeCourt(1)] : []);
+    if(state === 'play'){
+      courts.forEach(c => updateCourt(c, PB[c.i], dt, now));
+      const done = courts.find(c => c.sub === 'done');
+      if(done){ winner = players === 1 ? (done.score[0] > done.score[1] ? 0 : -1) : done.i; state = 'result'; sfx.win(); for(const k of ZK) padLock[k] = true; }
+    }
+    for(const c of show){
+      ctx.save(); ctx.beginPath(); ctx.rect(c.x0, 0, c.w, H); ctx.clip();
+      drawCourt(c);
+      const b = c.ball, far = b && b.z > CONFIG.netZ;
+      drawCPU(c);
+      if(b && state === 'play'){ drawBallShadow(c); if(far) drawBall(c); }
+      drawNet(c);
+      if(b && state === 'play') drawIncoming(c, PB[c.i], now);
+      ctx.restore();
+    }
+    if(players === 2){ ctx.strokeStyle = 'rgba(255,255,255,.8)'; ctx.lineWidth = 4; ctx.setLineDash([18,14]);
+      ctx.beginPath(); ctx.moveTo(W/2, 0); ctx.lineTo(W/2, H); ctx.stroke(); ctx.setLineDash([]); }
+    updatePads(bodies, dt*1000); drawZones();
+    bodies.forEach(B => { const i = PB.indexOf(B); drawBody(B, i >= 0 ? PCOL[i] : '#999999'); });
+    if(state === 'play') for(const c of courts){
+      if(c.ball && c.ball.z <= CONFIG.netZ && c.sub !== 'point'){ ctx.save(); ctx.beginPath(); ctx.rect(c.x0, 0, c.w, H); ctx.clip(); drawBall(c); ctx.restore(); }
+      drawFlash(c, now); drawHUD(c);
+    }
   }
-  if(inGame){ drawLanding(now, PB); drawCPU(); drawBall(); }
-  bodies.forEach(B => { const i = PB.indexOf(B); drawBody(B, i >= 0 ? PCOL[i] : '#999999'); });
-  if(inGame){ drawFlash(now); drawScore(); }
-  drawOverlay(now, PB);
+  drawMenu(now, PB);
   requestAnimationFrame(loop);
 }
 requestAnimationFrame(loop);
@@ -540,6 +581,7 @@ addEventListener('keydown', e => {
   else if(k === 't' && state === 'menu'){ level = (level+1) % CONFIG.levels.length; sfx.pad(); }
   else if(k === 'escape') state = 'menu';
   else if(k === 's') showSkel = !showSkel;
+  else if(k === 'v') showGhost = !showGhost;
   else if(k === 'e'){ editZones = !editZones; if(editZones) state = 'menu'; }
   else if(k === 'r' && editZones){ zones = defaultZones(); saveZones(); }
   else if(k === 'f'){ document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
